@@ -383,28 +383,31 @@ static int findInCircle(struct apiEntry *haystack, int haylen, struct apiOptions
     double radius = circle->radius; // in meters
     bool onlyClosest = circle->onlyClosest;
 
-    double circum = 40075e3; // earth circumference is 40075km
-    double fudge = 1.002; // make the box we check a little bigger
+    // Prefilter box for the spherical cap of the search circle. It must not
+    // be narrower than the cap, the exact distance check below does the rest.
+    // Use the polar radius (the smallest) plus a margin, so the box also covers
+    // the radii and approximations greatcircle() uses.
+    double minEarthRadius = 6356e3;
+    double fudge = 1.01;
+    double d = fudge * radius / minEarthRadius; // angular radius in radians
 
-    double londiff = fudge * radius / (cos(lat * M_PI / 180.0) * circum + 1) * 360;
-    double o1 = lon - londiff;
-    double o2 = lon + londiff;
-    o1 = o1 < -180 ? o1 + 360: o1;
-    o2 = o2 > 180 ? o2 - 360 : o2;
-    if (londiff >= 180) {
-        // just check all lon
-        o1 = -180;
-        o2 = 180;
-    }
-
-    double latdiff = fudge * radius / (circum / 2) * 180.0;
+    double latdiff = d * 180.0 / M_PI;
     double a1 = lat - latdiff;
     double a2 = lat + latdiff;
-    if (a1 < -90 || a2 > 90) {
-        // going over a pole, just check all lon
-        o1 = -180;
-        o2 = 180;
+
+    double o1 = -180;
+    double o2 = 180;
+    double cosLat = cos(lat * M_PI / 180.0);
+    if (a1 > -90 && a2 < 90 && d < M_PI / 2 && sin(d) < cosLat) {
+        // the cap doesn't contain a pole: its widest longitude extent
+        // (reached north of the center in the north) is asin(sin(d) / cos(lat))
+        double londiff = asin(sin(d) / cosLat) * 180.0 / M_PI;
+        o1 = lon - londiff;
+        o2 = lon + londiff;
+        o1 = o1 < -180 ? o1 + 360: o1;
+        o2 = o2 > 180 ? o2 - 360 : o2;
     }
+    // otherwise the cap covers a pole or more than a hemisphere: check all lon
     int32_t lat1 = (int32_t) (a1 * 1E6);
     int32_t lat2 = (int32_t) (a2 * 1E6);
 
