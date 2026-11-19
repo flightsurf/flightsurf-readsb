@@ -808,10 +808,17 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
 
     if (options->zstd || options->zstd_encode) {
         struct char_buffer new = { 0 };
-        size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(alloc);
+        // size for the payload actually written, not the uncompressed capacity
+        size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(payload_len);
         new.buffer = cmalloc(new_alloc);
+        if (!new.buffer) {
+            sfree(cb.buffer);
+            cb.len = 0;
+            return cb;
+        }
         new.alloc = new_alloc;
-        memset(new.buffer, 0x0, new_alloc);
+        // only the header padding needs zeroing, zstd writes the rest
+        memset(new.buffer, 0x0, API_REQ_PADSTART);
 
         struct char_buffer dst;
         dst.buffer = new.buffer + API_REQ_PADSTART;
@@ -836,7 +843,6 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
         if (ZSTD_isError(compressedSize)) {
             fprintf(stderr, "API zstd error: %s\n", ZSTD_getErrorName(compressedSize));
             sfree(cb.buffer);
-            cb.buffer = NULL;
             cb.len = 0;
             return cb;
         }
