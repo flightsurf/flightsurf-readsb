@@ -752,7 +752,7 @@ static void *globeJsonEntryPoint(void *arg) {
         struct timespec start_time;
         start_cpu_timing(&start_time);
 
-        for (int j = 0; j <= Modes.json_globe_indexes_len; j++) {
+        for (int j = 0; j < Modes.json_globe_indexes_len; j++) {
             int index = Modes.json_globe_indexes[j];
 
             char filename[32];
