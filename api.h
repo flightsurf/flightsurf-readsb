@@ -22,6 +22,8 @@ struct apiCon {
     int64_t lastReset; // milliseconds
     char *content_type;
     int readEOF; // peer closed its write side, only pending output remains
+    int readPaused; // read interest off while the thread is over its response memory limit
+    int64_t lastProgress; // ms, when the pending reply was created or last advanced
 };
 
 struct apiCircle {
@@ -135,7 +137,8 @@ struct apiThread {
     int index;
     int epfd;
     int eventfd;
-    int responseBytesBuffered;
+    int64_t responseBytesBuffered; // allocated size of the replies still held
+    int readPausedCount; // connections with readPaused set
     uint32_t requestCount;
     int conCount;
     int stackCount;
