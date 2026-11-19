@@ -23,7 +23,9 @@ struct apiCon {
     char *content_type;
     int readEOF; // peer closed its write side, only pending output remains
     int readPaused; // read interest off while the thread is over its response memory limit
-    int64_t lastProgress; // ms, when the pending reply was created or last advanced
+    int discardInput; // error reply queued, then write side shut down: drop input until EOF
+    int discardedBytes;
+    int64_t lastProgress; // ms, when the pending reply was created or last advanced, or the input drain began
 };
 
 struct apiCircle {

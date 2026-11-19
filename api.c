@@ -1148,10 +1148,9 @@ static void apiResetCon(struct apiCon *con, struct apiThread *thread) {
     con->lastReset = mstime();
 }
 
-static void sendStatus(int fd, int keepalive, const char *http_status) {
-    char buf[256];
+static int formatStatus(char *buf, size_t size, int keepalive, const char *http_status) {
     char *p = buf;
-    char *end = buf + sizeof(buf);
+    char *end = buf + size;
 
     p = safe_snprintf(p, end,
     "HTTP/1.1 %s\r\n"
@@ -1161,8 +1160,13 @@ static void sendStatus(int fd, int keepalive, const char *http_status) {
     "Content-length: 0\r\n\r\n",
     http_status,
     keepalive ? "keep-alive" : "close");
+    return p - buf;
+}
 
-    int res = send(fd, buf, strlen(buf), 0);
+static void sendStatus(int fd, int keepalive, const char *http_status) {
+    char buf[256];
+    int len = formatStatus(buf, sizeof(buf), keepalive, http_status);
+    int res = send(fd, buf, len, 0);
     MODES_NOTUSED(res);
 }
 
@@ -1598,6 +1602,51 @@ static void apiResumePaused(struct apiThread *thread) {
 }
 
 static void apiShutdown(struct apiCon *con, struct apiThread *thread, int line, int err);
+static void apiSendData(struct apiCon *con, struct apiThread *thread);
+
+#define API_DISCARD_MAX_BYTES (1024 * 1024)
+#define API_DISCARD_MAX_TIME (5 * SECONDS)
+
+// make reply the connection's pending output and count its memory
+static void apiAttachReply(struct apiCon *con, struct apiThread *thread, struct char_buffer reply) {
+    // reply.alloc is what we count: the allocation, the payload can be much smaller
+    if (reply.alloc < reply.len) {
+        reply.alloc = reply.len;
+    }
+    con->reply = reply;
+    con->lastProgress = mstime();
+    thread->responseBytesBuffered += reply.alloc;
+}
+
+// queue a header-only status reply through the normal send path, which
+// handles short writes and EAGAIN
+static void apiQueueStatus(struct apiCon *con, struct apiThread *thread, const char *http_status) {
+    struct char_buffer reply = { 0 };
+    reply.alloc = 256;
+    reply.buffer = cmalloc(reply.alloc);
+    if (!reply.buffer) {
+        apiCloseCon(con, thread);
+        return;
+    }
+    reply.len = formatStatus(reply.buffer, reply.alloc, con->keepalive, http_status);
+    con->bytesSent = 0;
+    apiAttachReply(con, thread, reply);
+    apiSendData(con, thread);
+}
+
+// the error reply of a discarding connection is out: shut down our write side
+// and keep draining input until the client closes (or the limits hit)
+static void apiErrorReplySent(struct apiCon *con, struct apiThread *thread) {
+    if (con->readEOF) {
+        apiCloseCon(con, thread);
+        return;
+    }
+    apiReleaseReply(con, thread);
+
+    shutdown(con->fd, SHUT_WR);
+    con->lastProgress = mstime(); // start of the input drain
+    apiUpdateEvents(con, thread);
+}
 
 // the client closed its write side: stop reading, finish the pending reply,
 // then close
@@ -1628,6 +1677,10 @@ static void apiSweepStalled(struct apiThread *thread, int64_t now) {
                 }
                 apiShutdown(con, thread, __LINE__, 0);
             }
+        } else if (con->discardInput && now - con->lastProgress > API_DISCARD_MAX_TIME) {
+            // with discardInput set, no pending reply means the error reply is
+            // out (apiErrorReplySent) and lastProgress marks the drain start
+            apiCloseCon(con, thread);
         }
     }
 }
@@ -1655,6 +1708,10 @@ static void apiSendData(struct apiCon *con, struct apiThread *thread) {
 
     // all data has been sent, reset the connection
     if (nwritten == toSend) {
+        if (con->discardInput) {
+            apiErrorReplySent(con, thread);
+            return;
+        }
         apiResetCon(con, thread);
         if (con->open) {
             apiUpdateEvents(con, thread);
@@ -1701,6 +1758,30 @@ static void apiShutdown(struct apiCon *con, struct apiThread *thread, int line, 
 
 static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
 
+    if (con->discardInput) {
+        // an error reply is queued or sent: drop what the client still sends,
+        // so that closing doesn't reset the connection before the client has
+        // read the reply. Bounded by bytes here and by time in apiSweepStalled.
+        char sink[4096];
+        int n = recv(con->fd, sink, sizeof(sink), 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            return;
+        }
+        if (n > 0) {
+            con->discardedBytes += n;
+            if (con->discardedBytes < API_DISCARD_MAX_BYTES) {
+                return;
+            }
+        }
+        if (n == 0 && apiReplyPending(con)) {
+            // client is done sending, finish the reply first
+            apiSetReadEOF(con, thread);
+            return;
+        }
+        apiCloseCon(con, thread);
+        return;
+    }
+
     // delay processing requests until we have more memory
     if (thread->responseBytesBuffered > API_THREAD_BUFFERED_MAX) {
         if (antiSpam(&thread->antiSpam[2], 5 * SECONDS)) {
@@ -1723,11 +1804,6 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
 
     int end_pad = 32;
     size_t requestMax = 1024 + 13 * API_REQ_LIST_MAX + end_pad;
-    if (request->len > requestMax) {
-        send400(con->fd, con->keepalive);
-        apiResetCon(con, thread);
-        return;
-    }
     if (!request->alloc) {
         request->alloc = 2048;
         request->buffer = realloc(request->buffer, request->alloc);
@@ -1789,6 +1865,13 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     char *newline = memchr(req_start + oldlen, '\n', req_len - oldlen);
     if (!newline || !strstr(req_start + imax(0, oldlen - 4), "\r\n\r\n")) {
         // request not complete
+        if (request->len + end_pad >= requestMax) {
+            // the buffer is full and the request is still incomplete: it's too
+            // long. The rest of it is unread, so the connection can't be reused.
+            con->keepalive = 0;
+            con->discardInput = 1;
+            apiQueueStatus(con, thread, "400 Bad Request");
+        }
         return;
     }
 
@@ -1919,13 +2002,7 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     // copy the header into the correct position immediately before the payload (which we already have)
     memcpy(reply.buffer + con->bytesSent, header, hlen);
 
-    // reply.alloc is what we count: the allocation, the payload can be much smaller
-    if (reply.alloc < reply.len) {
-        reply.alloc = reply.len;
-    }
-    con->reply = reply;
-    con->lastProgress = mstime();
-    thread->responseBytesBuffered += reply.alloc;
+    apiAttachReply(con, thread, reply);
     apiSendData(con, thread);
 }
 static void acceptCon(struct apiCon *con, struct apiThread *thread) {
