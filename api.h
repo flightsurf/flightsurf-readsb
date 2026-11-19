@@ -21,6 +21,7 @@ struct apiCon {
     struct char_buffer request;
     int64_t lastReset; // milliseconds
     char *content_type;
+    int readEOF; // peer closed its write side, only pending output remains
 };
 
 struct apiCircle {

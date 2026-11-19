@@ -1553,20 +1553,44 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
     return apiReq(thread, options);
 }
 
+static int apiReplyPending(struct apiCon *con) {
+    return con->reply.buffer && con->bytesSent < con->reply.len;
+}
+
+// set epoll interest from the connection state
+static void apiUpdateEvents(struct apiCon *con, struct apiThread *thread) {
+    uint32_t events = EPOLLERR | EPOLLHUP;
+    if (!con->readEOF) {
+        events |= EPOLLIN | EPOLLRDHUP;
+    }
+    if (apiReplyPending(con)) {
+        events |= EPOLLOUT;
+    }
+    if (events == con->events) {
+        return;
+    }
+    con->events = events;
+    struct epoll_event epollEvent = { .events = con->events };
+    epollEvent.data.ptr = con;
+    if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
+        perror("apiUpdateEvents() epoll_ctl fail:");
+    }
+}
+
+// the client closed its write side: stop reading, finish the pending reply,
+// then close
+static void apiSetReadEOF(struct apiCon *con, struct apiThread *thread) {
+    con->readEOF = 1;
+    con->keepalive = 0;
+    apiUpdateEvents(con, thread);
+}
+
 static void apiSendData(struct apiCon *con, struct apiThread *thread) {
     struct char_buffer *reply = &con->reply;
     int toSend = reply->len - con->bytesSent;
 
     if (toSend <= 0) {
-        if ((con->events & EPOLLOUT)) {
-            con->events = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP;
-            struct epoll_event epollEvent = { .events = con->events };
-            epollEvent.data.ptr = con;
-
-            if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
-                perror("apiResetCon() epoll_ctl fail:");
-            }
-        }
+        apiUpdateEvents(con, thread);
         if (toSend < 0) {
             fprintf(stderr, "wat?! toSend < 0\n");
         }
@@ -1584,6 +1608,9 @@ static void apiSendData(struct apiCon *con, struct apiThread *thread) {
     // all data has been sent, reset the connection
     if (nwritten == toSend) {
         apiResetCon(con, thread);
+        if (con->open) {
+            apiUpdateEvents(con, thread);
+        }
         return;
     }
 
@@ -1603,15 +1630,7 @@ static void apiSendData(struct apiCon *con, struct apiThread *thread) {
     //fprintf(stderr, "wrote only %d of %d\n", nwritten, toSend);
 
     // couldn't write everything, set EPOLLOUT
-    if (!(con->events & EPOLLOUT)) {
-        con->events = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP | EPOLLOUT;
-        struct epoll_event epollEvent = { .events = con->events };
-        epollEvent.data.ptr = con;
-
-        if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
-            perror("apiSendData() epoll_ctl fail:");
-        }
-    }
+    apiUpdateEvents(con, thread);
 
     return;
 }
@@ -1684,6 +1703,12 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     }
 
     if (nread == 0) {
+        if (apiReplyPending(con)) {
+            // the client closed its write side after a complete request
+            // (TCP half-close): stop reading, finish the reply, then close
+            apiSetReadEOF(con, thread);
+            return;
+        }
         apiShutdown(con, thread, __LINE__, 0);
         return;
     }
@@ -2008,25 +2033,33 @@ static void *apiThreadEntryPoint(void *arg) {
                 continue;
             }
 
-            if (event.events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
-                if (con->open) {
-                    apiReadRequest(con, thread);
-                } else {
-                    apiShutdown(con, thread, __LINE__, 0);
-                }
+            if (!con->open) {
+                // closed earlier while handling this batch of events
                 continue;
             }
 
-            if (con->open) {
-                if (event.events & EPOLLIN) {
-                    apiReadRequest(con, thread);
-                }
-                if (event.events & EPOLLOUT) {
+            if (event.events & EPOLLERR) {
+                apiShutdown(con, thread, __LINE__, 0);
+                continue;
+            }
+
+            // EPOLLRDHUP means the client's write side is closed: read to EOF,
+            // keep sending pending output. On EPOLLHUP the send fails and
+            // closes the connection.
+            if ((event.events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP))
+                    && !con->readEOF) {
+                apiReadRequest(con, thread);
+            }
+            if (con->open && (event.events & (EPOLLOUT | EPOLLHUP))) {
+                if (apiReplyPending(con)) {
                     apiSendData(con, thread);
+                } else if ((event.events & EPOLLHUP) && con->readEOF) {
+                    // nothing to send and we are not reading: the client is gone
+                    apiShutdown(con, thread, __LINE__, 0);
                 }
             }
 
-            if (con->wakeups++ > 512 * 1024) {
+            if (con->open && con->wakeups++ > 512 * 1024) {
                 if (antiSpam(&thread->antiSpam[7], 5 * SECONDS)) {
                     fprintf(stderr, "connection triggered too many events (bad webserver logic), send 500 :/ (EPOLLIN: %d, EPOLLOUT: %d) "
                             "(reply.len: %d, bytesSent: %d, request.len: %d open: %d)\n",
