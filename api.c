@@ -894,12 +894,28 @@ static inline int apiAdd(struct apiBuffer *buffer, struct aircraft *a, int64_t n
     return 1;
 }
 
+// out of memory while building the json cache: publish an empty snapshot
+// rather than entries pointing at missing json, readsb exits soon anyhow
+static void apiGenerateJsonFail(struct apiBuffer *buffer) {
+    sfree(buffer->json);
+    buffer->jsonLen = 0;
+    buffer->len = 0;
+    memset(buffer->hexHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+    memset(buffer->regHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+    memset(buffer->callsignHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+}
+
 static inline void apiGenerateJson(struct apiBuffer *buffer, int64_t now) {
     sfree(buffer->json);
     buffer->json = NULL;
 
     size_t alloc = buffer->len * 1024 + 4096; // The initial buffer is resized as needed
     buffer->json = (char *) cmalloc(alloc);
+    if (!buffer->json) {
+        // cmalloc has logged the failure and scheduled the exit
+        apiGenerateJsonFail(buffer);
+        return;
+    }
     char *p = buffer->json;
     char *end = buffer->json + alloc;
 
@@ -907,7 +923,15 @@ static inline void apiGenerateJson(struct apiBuffer *buffer, int64_t now) {
         if ((p + 16 * 1024) >= end) {
             int used = p - buffer->json;
             alloc *= 2;
-            buffer->json = (char *) realloc(buffer->json, alloc);
+            char *grown = (char *) realloc(buffer->json, alloc);
+            if (!grown) {
+                // realloc failed, the old buffer is still ours to free
+                fprintf(stderr, "FATAL: apiGenerateJson: realloc of %lld bytes failed (insufficient memory?)\n", (long long) alloc);
+                setExit(2);
+                apiGenerateJsonFail(buffer);
+                return;
+            }
+            buffer->json = grown;
             p = buffer->json + used;
             end = buffer->json + alloc;
         }
@@ -2431,8 +2455,10 @@ static struct char_buffer apiGenerateAircraftJsonBuffer(threadpool_buffer_t *pbu
 
     p = safe_snprintf(p, end, "  \"aircraft\" : [");
 
-    memcpy(p, buffer->json, buffer->jsonLen);
-    p += buffer->jsonLen;
+    if (buffer->jsonLen > 0) {
+        memcpy(p, buffer->json, buffer->jsonLen);
+        p += buffer->jsonLen;
+    }
 
     // json objects in cache are terminated by a comma: \n{ .... },
     if (*(p-1) == ',')
