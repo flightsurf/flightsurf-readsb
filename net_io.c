@@ -6262,6 +6262,15 @@ static void modesReadFromClient(struct client *c, struct messageBuffer *mb) {
         fprintf(stderr, "c->service null jahFuN3e\n");
         return;
     }
+    if (c->processing && c->service->read_mode == READ_MODE_ASTERIX) {
+        // Another decode worker is inside processClient() for this client and
+        // has released decodeLock to drain its batch. A CAT021 block is
+        // decoded from buf in place, record by record, so don't resume the
+        // client here: we would compact or refill buf under that worker. It
+        // carries on with the client itself, and epoll is level-triggered,
+        // so pending input is reported again.
+        return;
+    }
 
     if (!c->bufferToProcess) {
         c->bContinue = 1;
