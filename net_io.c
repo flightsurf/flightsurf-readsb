@@ -2281,16 +2281,26 @@ static void readFspec(uint8_t *fspec, char **p, char *end){
 //
 // Read Asterix Time
 //
+// ASTERIX sends the UTC time of day (ms since midnight): place it on the day
+// that puts it closest to now, so it works on either side of midnight
+static int64_t asterixTimeOfDayToMs(int64_t mssm, int64_t now) {
+    const int64_t day = 86400000;
+    int64_t midnight = (now / day) * day;
+    int64_t ts = midnight + mssm;
+    int64_t diff = ts - now;
+    if (diff > day / 2) {
+        ts -= day; // e.g. 23:59:59 received at 00:00:01: yesterday
+    } else if (diff < -day / 2) {
+        ts += day; // e.g. 00:00:01 received at 23:59:59: tomorrow (clock skew)
+    }
+    return ts;
+}
+
 static uint64_t readAsterixTime(char **p) {
     int rawtime = ((*(*p) & 0xff) << 16) + ((*(*p + 1) & 0xff) << 8) + (*(*p + 2) & 0xff);
     int mssm = (int)(rawtime / .128);
-    long midnight = (long)(mstime() / 86400000) * 86400000;
-    int diff = (int)(midnight + mssm - mstime());
     (*p) += 3;
-    if (abs(diff) > 43200000){
-    	return midnight - 86400000 + mssm;
-    }
-    return midnight + mssm;
+    return asterixTimeOfDayToMs(mssm, mstime());
 }
 
 //
