@@ -110,8 +110,18 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
             events[i].events |= EPOLLOUT;
         if (kevents[i].flags & EV_ERROR)
             events[i].events |= EPOLLERR;
-        if (kevents[i].flags & EV_EOF)
-            events[i].events |= EPOLLHUP;
+        if (kevents[i].flags & EV_EOF) {
+            /* Match Linux: EOF on the read filter means the peer closed its
+             * write side (EPOLLRDHUP), the connection may still take our
+             * output. EOF on the write filter means nothing more can be
+             * sent (EPOLLHUP). fflags carries a pending socket error. */
+            if (kevents[i].filter == EVFILT_READ)
+                events[i].events |= EPOLLRDHUP;
+            else
+                events[i].events |= EPOLLHUP;
+            if (kevents[i].fflags)
+                events[i].events |= EPOLLERR;
+        }
         events[i].data.ptr = kevents[i].udata;
     }
     
