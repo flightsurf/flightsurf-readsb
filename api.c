@@ -494,7 +494,7 @@ static struct apiBuffer *apiBufferAcquire(int flipIndex) {
     }
 }
 
-static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptions *options, struct apiBuffer *buffer) {
+static struct char_buffer apiReqBuffer(struct apiOptions *options, struct apiBuffer *buffer) {
     struct apiEntry *haystack;
     int haylen;
     struct range pos_range;
@@ -795,7 +795,6 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
     }
 
     cb.len = p - cb.buffer;
-    size_t payload_len = p - payload;
 
     if (cb.len > alloc) {
         fprintf(stderr, "apiReq buffer insufficient\n");
@@ -806,56 +805,65 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
         sfree(matches);
     }
 
-    if (options->zstd || options->zstd_encode) {
-        struct char_buffer new = { 0 };
-        // size for the payload actually written, not the uncompressed capacity
-        size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(payload_len);
-        new.buffer = cmalloc(new_alloc);
-        if (!new.buffer) {
-            sfree(cb.buffer);
-            cb.len = 0;
-            return cb;
-        }
-        new.alloc = new_alloc;
-        // only the header padding needs zeroing, zstd writes the rest
-        memset(new.buffer, 0x0, API_REQ_PADSTART);
+    return cb;
+}
 
-        struct char_buffer dst;
-        dst.buffer = new.buffer + API_REQ_PADSTART;
-        dst.len = new_alloc - API_REQ_PADSTART;
-
-        //fprintf(stderr, "payload_len %ld\n", (long) payload_len);
-
-        size_t compressedSize = ZSTD_compressCCtx(thread->cctx,
-                dst.buffer, dst.len,
-                payload, payload_len,
-                API_ZSTD_LVL);
-
-        dst.len = compressedSize;
-        new.len = API_REQ_PADSTART + compressedSize;
-        ident(dst);
-
-        //free uncompressed buffer
+// compresses the reply built by apiReqBuffer(); it needs only the reply, not the
+// snapshot, so apiReq() calls it after releasing the snapshot lock
+static struct char_buffer apiCompressReply(struct apiThread *thread, struct char_buffer cb) {
+    char *payload = cb.buffer + API_REQ_PADSTART;
+    size_t payload_len = cb.len - API_REQ_PADSTART;
+    struct char_buffer new = { 0 };
+    // size for the payload actually written, not the uncompressed capacity
+    size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(payload_len);
+    new.buffer = cmalloc(new_alloc);
+    if (!new.buffer) {
         sfree(cb.buffer);
-
-        cb = new;
-
-        if (ZSTD_isError(compressedSize)) {
-            fprintf(stderr, "API zstd error: %s\n", ZSTD_getErrorName(compressedSize));
-            sfree(cb.buffer);
-            cb.len = 0;
-            return cb;
-        }
-        //fprintf(stderr, "first 4 bytes: %08x len: %ld\n", *((uint32_t *) cb.buffer), (long) cb.len);
+        cb.len = 0;
+        return cb;
     }
+    new.alloc = new_alloc;
+    // only the header padding needs zeroing, zstd writes the rest
+    memset(new.buffer, 0x0, API_REQ_PADSTART);
+
+    struct char_buffer dst;
+    dst.buffer = new.buffer + API_REQ_PADSTART;
+    dst.len = new_alloc - API_REQ_PADSTART;
+
+    //fprintf(stderr, "payload_len %ld\n", (long) payload_len);
+
+    size_t compressedSize = ZSTD_compressCCtx(thread->cctx,
+            dst.buffer, dst.len,
+            payload, payload_len,
+            API_ZSTD_LVL);
+
+    dst.len = compressedSize;
+    new.len = API_REQ_PADSTART + compressedSize;
+    ident(dst);
+
+    //free uncompressed buffer
+    sfree(cb.buffer);
+
+    cb = new;
+
+    if (ZSTD_isError(compressedSize)) {
+        fprintf(stderr, "API zstd error: %s\n", ZSTD_getErrorName(compressedSize));
+        sfree(cb.buffer);
+        cb.len = 0;
+        return cb;
+    }
+    //fprintf(stderr, "first 4 bytes: %08x len: %ld\n", *((uint32_t *) cb.buffer), (long) cb.len);
 
     return cb;
 }
 
 static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *options) {
     struct apiBuffer *buffer = apiBufferAcquire(thread->index);
-    struct char_buffer cb = apiReqBuffer(thread, options, buffer);
+    struct char_buffer cb = apiReqBuffer(options, buffer);
     pthread_rwlock_unlock(&buffer->lock);
+    if (cb.buffer && (options->zstd || options->zstd_encode)) {
+        cb = apiCompressReply(thread, cb);
+    }
     return cb;
 }
 
@@ -1001,6 +1009,7 @@ static int apiUpdate() {
     // a reader still holds the inactive buffer: keep serving the current one for
     // another interval rather than wait for it
     if (pthread_rwlock_trywrlock(&buffer->lock) != 0) {
+        Modes.stats_current.api_update_skipped++;
         return 0;
     }
 
@@ -2564,8 +2573,31 @@ static struct char_buffer apiGenerateGlobeJsonBuffer(int globe_index, threadpool
     return cb;
 }
 
-struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer) {
+// Read locks the snapshot with timestamp *snapshot if a buffer still holds it, so the
+// tiles of one globe pass come from the same snapshot.  The lock is taken per tile, not
+// for the whole pass, so apiUpdate() is not held off while the tiles are written.
+// If the pass spans two updates, that snapshot is gone: lock the current one and
+// continue the pass with it.  *snapshot == 0 starts a pass.
+static struct apiBuffer *apiBufferAcquireSnapshot(int64_t *snapshot) {
+    if (*snapshot) {
+        for (int i = 0; i < 2; i++) {
+            struct apiBuffer *buffer = &Modes.apiBuffer[i];
+            if (pthread_rwlock_tryrdlock(&buffer->lock) != 0) {
+                continue;
+            }
+            if (buffer->timestamp == *snapshot) {
+                return buffer;
+            }
+            pthread_rwlock_unlock(&buffer->lock);
+        }
+    }
     struct apiBuffer *buffer = apiBufferAcquire(0);
+    *snapshot = buffer->timestamp;
+    return buffer;
+}
+
+struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer, int64_t *snapshot) {
+    struct apiBuffer *buffer = apiBufferAcquireSnapshot(snapshot);
     struct char_buffer cb = apiGenerateGlobeJsonBuffer(globe_index, pbuffer, buffer);
     pthread_rwlock_unlock(&buffer->lock);
     return cb;

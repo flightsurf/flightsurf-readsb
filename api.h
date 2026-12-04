@@ -161,6 +161,7 @@ void apiInit();
 void apiCleanup();
 
 struct char_buffer apiGenerateAircraftJson(threadpool_buffer_t *pbuffer);
-struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer);
+// *snapshot: 0 before the first tile of a pass, then passed back unchanged
+struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer, int64_t *snapshot);
 
 #endif
