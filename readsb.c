@@ -752,12 +752,13 @@ static void *globeJsonEntryPoint(void *arg) {
         struct timespec start_time;
         start_cpu_timing(&start_time);
 
-        for (int j = 0; j <= Modes.json_globe_indexes_len; j++) {
+        int64_t snapshot = 0; // all tiles of this pass from one API snapshot
+        for (int j = 0; j < Modes.json_globe_indexes_len; j++) {
             int index = Modes.json_globe_indexes[j];
 
             char filename[32];
             snprintf(filename, 31, "globe_%04d.json", index);
-            struct char_buffer cb = apiGenerateGlobeJson(index, &pass_buffer);
+            struct char_buffer cb = apiGenerateGlobeJson(index, &pass_buffer, &snapshot);
             writeJsonToGzip(Modes.json_dir, filename, cb, 1);
         }
 

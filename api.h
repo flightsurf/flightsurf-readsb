@@ -21,6 +21,11 @@ struct apiCon {
     struct char_buffer request;
     int64_t lastReset; // milliseconds
     char *content_type;
+    int readEOF; // peer closed its write side, only pending output remains
+    int readPaused; // read interest off while the thread is over its response memory limit
+    int discardInput; // error reply queued, then write side shut down: drop input until EOF
+    int discardedBytes;
+    int64_t lastProgress; // ms, when the pending reply was created or last advanced, or the input drain began
 };
 
 struct apiCircle {
@@ -134,7 +139,8 @@ struct apiThread {
     int index;
     int epfd;
     int eventfd;
-    int responseBytesBuffered;
+    int64_t responseBytesBuffered; // allocated size of the replies still held
+    int readPausedCount; // connections with readPaused set
     uint32_t requestCount;
     int conCount;
     int stackCount;
@@ -155,6 +161,7 @@ void apiInit();
 void apiCleanup();
 
 struct char_buffer apiGenerateAircraftJson(threadpool_buffer_t *pbuffer);
-struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer);
+// *snapshot: 0 before the first tile of a pass, then passed back unchanged
+struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer, int64_t *snapshot);
 
 #endif

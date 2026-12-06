@@ -319,6 +319,7 @@ void add_stats(const struct stats *st1, const struct stats *st2, struct stats *t
     }
 
     target->api_request_count = st1->api_request_count + st2->api_request_count;
+    target->api_update_skipped = st1->api_update_skipped + st2->api_update_skipped;
 
     target->recentTraceWrites = st1->recentTraceWrites + st2->recentTraceWrites;
     target->fullTraceWrites = st1->fullTraceWrites + st2->fullTraceWrites;
@@ -800,6 +801,7 @@ struct char_buffer generatePromFile(int64_t now) {
 #undef CPU_MILLIS
 
     p = safe_snprintf(p, end, "readsb_api_request_count %llu\n", (unsigned long long) st->api_request_count);
+    p = safe_snprintf(p, end, "readsb_api_update_skipped %u\n", st->api_update_skipped);
     p = safe_snprintf(p, end, "readsb_tracewrites_recent %u\n", st->recentTraceWrites);
     p = safe_snprintf(p, end, "readsb_tracewrites_full %u\n", st->fullTraceWrites);
     p = safe_snprintf(p, end, "readsb_tracewrites_perm %u\n", st->permTraceWrites);

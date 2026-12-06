@@ -93,6 +93,7 @@ struct stats
   struct timespec api_worker_cpu;
   struct timespec api_update_cpu;
   uint64_t api_request_count;
+  uint32_t api_update_skipped; // apiUpdate() found a reader on the inactive buffer
   // remote messages:
   uint32_t remote_received_modeac;
   uint32_t remote_received_modes;

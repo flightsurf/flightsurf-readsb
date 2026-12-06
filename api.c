@@ -383,28 +383,31 @@ static int findInCircle(struct apiEntry *haystack, int haylen, struct apiOptions
     double radius = circle->radius; // in meters
     bool onlyClosest = circle->onlyClosest;
 
-    double circum = 40075e3; // earth circumference is 40075km
-    double fudge = 1.002; // make the box we check a little bigger
+    // Prefilter box for the spherical cap of the search circle. It must not
+    // be narrower than the cap, the exact distance check below does the rest.
+    // Use the polar radius (the smallest) plus a margin, so the box also covers
+    // the radii and approximations greatcircle() uses.
+    double minEarthRadius = 6356e3;
+    double fudge = 1.01;
+    double d = fudge * radius / minEarthRadius; // angular radius in radians
 
-    double londiff = fudge * radius / (cos(lat * M_PI / 180.0) * circum + 1) * 360;
-    double o1 = lon - londiff;
-    double o2 = lon + londiff;
-    o1 = o1 < -180 ? o1 + 360: o1;
-    o2 = o2 > 180 ? o2 - 360 : o2;
-    if (londiff >= 180) {
-        // just check all lon
-        o1 = -180;
-        o2 = 180;
-    }
-
-    double latdiff = fudge * radius / (circum / 2) * 180.0;
+    double latdiff = d * 180.0 / M_PI;
     double a1 = lat - latdiff;
     double a2 = lat + latdiff;
-    if (a1 < -90 || a2 > 90) {
-        // going over a pole, just check all lon
-        o1 = -180;
-        o2 = 180;
+
+    double o1 = -180;
+    double o2 = 180;
+    double cosLat = cos(lat * M_PI / 180.0);
+    if (a1 > -90 && a2 < 90 && d < M_PI / 2 && sin(d) < cosLat) {
+        // the cap doesn't contain a pole: its widest longitude extent
+        // (reached north of the center in the north) is asin(sin(d) / cos(lat))
+        double londiff = asin(sin(d) / cosLat) * 180.0 / M_PI;
+        o1 = lon - londiff;
+        o2 = lon + londiff;
+        o1 = o1 < -180 ? o1 + 360: o1;
+        o2 = o2 > 180 ? o2 - 360 : o2;
     }
+    // otherwise the cap covers a pole or more than a hemisphere: check all lon
     int32_t lat1 = (int32_t) (a1 * 1E6);
     int32_t lat2 = (int32_t) (a2 * 1E6);
 
@@ -491,7 +494,7 @@ static struct apiBuffer *apiBufferAcquire(int flipIndex) {
     }
 }
 
-static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptions *options, struct apiBuffer *buffer) {
+static struct char_buffer apiReqBuffer(struct apiOptions *options, struct apiBuffer *buffer) {
     struct apiEntry *haystack;
     int haylen;
     struct range pos_range;
@@ -669,6 +672,7 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
     cb.buffer = cmalloc(alloc);
     if (!cb.buffer)
         return cb;
+    cb.alloc = alloc;
 
     char *payload = cb.buffer + API_REQ_PADSTART;
     char *p = payload;
@@ -791,7 +795,6 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
     }
 
     cb.len = p - cb.buffer;
-    size_t payload_len = p - payload;
 
     if (cb.len > alloc) {
         fprintf(stderr, "apiReq buffer insufficient\n");
@@ -802,49 +805,65 @@ static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptio
         sfree(matches);
     }
 
-    if (options->zstd || options->zstd_encode) {
-        struct char_buffer new = { 0 };
-        size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(alloc);
-        new.buffer = cmalloc(new_alloc);
-        memset(new.buffer, 0x0, new_alloc);
+    return cb;
+}
 
-        struct char_buffer dst;
-        dst.buffer = new.buffer + API_REQ_PADSTART;
-        dst.len = new_alloc - API_REQ_PADSTART;
-
-        //fprintf(stderr, "payload_len %ld\n", (long) payload_len);
-
-        size_t compressedSize = ZSTD_compressCCtx(thread->cctx,
-                dst.buffer, dst.len,
-                payload, payload_len,
-                API_ZSTD_LVL);
-
-        dst.len = compressedSize;
-        new.len = API_REQ_PADSTART + compressedSize;
-        ident(dst);
-
-        //free uncompressed buffer
+// compresses the reply built by apiReqBuffer(); it needs only the reply, not the
+// snapshot, so apiReq() calls it after releasing the snapshot lock
+static struct char_buffer apiCompressReply(struct apiThread *thread, struct char_buffer cb) {
+    char *payload = cb.buffer + API_REQ_PADSTART;
+    size_t payload_len = cb.len - API_REQ_PADSTART;
+    struct char_buffer new = { 0 };
+    // size for the payload actually written, not the uncompressed capacity
+    size_t new_alloc = API_REQ_PADSTART + ZSTD_compressBound(payload_len);
+    new.buffer = cmalloc(new_alloc);
+    if (!new.buffer) {
         sfree(cb.buffer);
-
-        cb = new;
-
-        if (ZSTD_isError(compressedSize)) {
-            fprintf(stderr, "API zstd error: %s\n", ZSTD_getErrorName(compressedSize));
-            sfree(cb.buffer);
-            cb.buffer = NULL;
-            cb.len = 0;
-            return cb;
-        }
-        //fprintf(stderr, "first 4 bytes: %08x len: %ld\n", *((uint32_t *) cb.buffer), (long) cb.len);
+        cb.len = 0;
+        return cb;
     }
+    new.alloc = new_alloc;
+    // only the header padding needs zeroing, zstd writes the rest
+    memset(new.buffer, 0x0, API_REQ_PADSTART);
+
+    struct char_buffer dst;
+    dst.buffer = new.buffer + API_REQ_PADSTART;
+    dst.len = new_alloc - API_REQ_PADSTART;
+
+    //fprintf(stderr, "payload_len %ld\n", (long) payload_len);
+
+    size_t compressedSize = ZSTD_compressCCtx(thread->cctx,
+            dst.buffer, dst.len,
+            payload, payload_len,
+            API_ZSTD_LVL);
+
+    dst.len = compressedSize;
+    new.len = API_REQ_PADSTART + compressedSize;
+    ident(dst);
+
+    //free uncompressed buffer
+    sfree(cb.buffer);
+
+    cb = new;
+
+    if (ZSTD_isError(compressedSize)) {
+        fprintf(stderr, "API zstd error: %s\n", ZSTD_getErrorName(compressedSize));
+        sfree(cb.buffer);
+        cb.len = 0;
+        return cb;
+    }
+    //fprintf(stderr, "first 4 bytes: %08x len: %ld\n", *((uint32_t *) cb.buffer), (long) cb.len);
 
     return cb;
 }
 
 static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *options) {
     struct apiBuffer *buffer = apiBufferAcquire(thread->index);
-    struct char_buffer cb = apiReqBuffer(thread, options, buffer);
+    struct char_buffer cb = apiReqBuffer(options, buffer);
     pthread_rwlock_unlock(&buffer->lock);
+    if (cb.buffer && (options->zstd || options->zstd_encode)) {
+        cb = apiCompressReply(thread, cb);
+    }
     return cb;
 }
 
@@ -889,12 +908,28 @@ static inline int apiAdd(struct apiBuffer *buffer, struct aircraft *a, int64_t n
     return 1;
 }
 
+// out of memory while building the json cache: publish an empty snapshot
+// rather than entries pointing at missing json, readsb exits soon anyhow
+static void apiGenerateJsonFail(struct apiBuffer *buffer) {
+    sfree(buffer->json);
+    buffer->jsonLen = 0;
+    buffer->len = 0;
+    memset(buffer->hexHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+    memset(buffer->regHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+    memset(buffer->callsignHash, 0x0, buffer->hashBuckets * sizeof(struct apiEntry*));
+}
+
 static inline void apiGenerateJson(struct apiBuffer *buffer, int64_t now) {
     sfree(buffer->json);
     buffer->json = NULL;
 
     size_t alloc = buffer->len * 1024 + 4096; // The initial buffer is resized as needed
     buffer->json = (char *) cmalloc(alloc);
+    if (!buffer->json) {
+        // cmalloc has logged the failure and scheduled the exit
+        apiGenerateJsonFail(buffer);
+        return;
+    }
     char *p = buffer->json;
     char *end = buffer->json + alloc;
 
@@ -902,7 +937,15 @@ static inline void apiGenerateJson(struct apiBuffer *buffer, int64_t now) {
         if ((p + 16 * 1024) >= end) {
             int used = p - buffer->json;
             alloc *= 2;
-            buffer->json = (char *) realloc(buffer->json, alloc);
+            char *grown = (char *) realloc(buffer->json, alloc);
+            if (!grown) {
+                // realloc failed, the old buffer is still ours to free
+                fprintf(stderr, "FATAL: apiGenerateJson: realloc of %lld bytes failed (insufficient memory?)\n", (long long) alloc);
+                setExit(2);
+                apiGenerateJsonFail(buffer);
+                return;
+            }
+            buffer->json = grown;
             p = buffer->json + used;
             end = buffer->json + alloc;
         }
@@ -966,6 +1009,7 @@ static int apiUpdate() {
     // a reader still holds the inactive buffer: keep serving the current one for
     // another interval rather than wait for it
     if (pthread_rwlock_trywrlock(&buffer->lock) != 0) {
+        Modes.stats_current.api_update_skipped++;
         return 0;
     }
 
@@ -1076,6 +1120,15 @@ static int shutClose(int fd) {
     return close(fd);
 }
 
+// free the reply and stop counting its memory (counted as reply.alloc)
+static void apiReleaseReply(struct apiCon *con, struct apiThread *thread) {
+    thread->responseBytesBuffered -= con->reply.alloc;
+    sfree(con->reply.buffer);
+    con->reply.len = 0;
+    con->reply.alloc = 0;
+    con->bytesSent = 0;
+}
+
 static void apiCloseCon(struct apiCon *con, struct apiThread *thread) {
     if (!con->open) {
         fprintf(stderr, "apiCloseCon double close!\n");
@@ -1101,13 +1154,12 @@ static void apiCloseCon(struct apiCon *con, struct apiThread *thread) {
     con->request.len = 0;
     con->request.alloc = 0;
 
-    struct char_buffer *reply = &con->reply;
+    apiReleaseReply(con, thread);
 
-    thread->responseBytesBuffered -= reply->len;
-
-    sfree(reply->buffer);
-    reply->len = 0;
-    reply->alloc = 0;
+    if (con->readPaused) {
+        con->readPaused = 0;
+        thread->readPausedCount--;
+    }
 
     con->open = 0;
     thread->conCount--;
@@ -1133,24 +1185,14 @@ static void apiResetCon(struct apiCon *con, struct apiThread *thread) {
     // not freeing request buffer, rather reusing it
     con->request.len = 0;
 
-    con->bytesSent = 0;
-
-    struct char_buffer *reply = &con->reply;
-
-    thread->responseBytesBuffered -= reply->len;
-
-    // free reply buffer
-    sfree(reply->buffer);
-    reply->len = 0;
-    reply->alloc = 0;
+    apiReleaseReply(con, thread);
 
     con->lastReset = mstime();
 }
 
-static void sendStatus(int fd, int keepalive, const char *http_status) {
-    char buf[256];
+static int formatStatus(char *buf, size_t size, int keepalive, const char *http_status) {
     char *p = buf;
-    char *end = buf + sizeof(buf);
+    char *end = buf + size;
 
     p = safe_snprintf(p, end,
     "HTTP/1.1 %s\r\n"
@@ -1160,8 +1202,13 @@ static void sendStatus(int fd, int keepalive, const char *http_status) {
     "Content-length: 0\r\n\r\n",
     http_status,
     keepalive ? "keep-alive" : "close");
+    return p - buf;
+}
 
-    int res = send(fd, buf, strlen(buf), 0);
+static void sendStatus(int fd, int keepalive, const char *http_status) {
+    char buf[256];
+    int len = formatStatus(buf, sizeof(buf), keepalive, http_status);
+    int res = send(fd, buf, len, 0);
     MODES_NOTUSED(res);
 }
 
@@ -1553,20 +1600,139 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
     return apiReq(thread, options);
 }
 
+static int apiReplyPending(struct apiCon *con) {
+    return con->reply.buffer && con->bytesSent < con->reply.len;
+}
+
+// set epoll interest from the connection state
+static void apiUpdateEvents(struct apiCon *con, struct apiThread *thread) {
+    uint32_t events = EPOLLERR | EPOLLHUP;
+    if (!con->readEOF && !con->readPaused) {
+        events |= EPOLLIN | EPOLLRDHUP;
+    }
+    if (apiReplyPending(con)) {
+        events |= EPOLLOUT;
+    }
+    if (events == con->events) {
+        return;
+    }
+    con->events = events;
+    struct epoll_event epollEvent = { .events = con->events };
+    epollEvent.data.ptr = con;
+    if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
+        perror("apiUpdateEvents() epoll_ctl fail:");
+    }
+}
+
+#ifndef API_THREAD_BUFFERED_MAX
+#define API_THREAD_BUFFERED_MAX (512 * 1024 * 1024)
+#endif
+
+// re-enable reading on connections paused for memory once replies have drained
+static void apiResumePaused(struct apiThread *thread) {
+    if (!thread->readPausedCount || thread->responseBytesBuffered > API_THREAD_BUFFERED_MAX) {
+        return;
+    }
+    for (int j = 0; j < Modes.api_fds_per_thread && thread->readPausedCount; j++) {
+        struct apiCon *con = &thread->cons[j];
+        if (con->open && con->readPaused) {
+            con->readPaused = 0;
+            thread->readPausedCount--;
+            apiUpdateEvents(con, thread);
+        }
+    }
+}
+
+static void apiShutdown(struct apiCon *con, struct apiThread *thread, int line, int err);
+static void apiSendData(struct apiCon *con, struct apiThread *thread);
+
+#define API_DISCARD_MAX_BYTES (1024 * 1024)
+#define API_DISCARD_MAX_TIME (5 * SECONDS)
+
+// make reply the connection's pending output and count its memory
+static void apiAttachReply(struct apiCon *con, struct apiThread *thread, struct char_buffer reply) {
+    // reply.alloc is what we count: the allocation, the payload can be much smaller
+    if (reply.alloc < reply.len) {
+        reply.alloc = reply.len;
+    }
+    con->reply = reply;
+    con->lastProgress = mstime();
+    thread->responseBytesBuffered += reply.alloc;
+}
+
+// queue a header-only status reply through the normal send path, which
+// handles short writes and EAGAIN
+static void apiQueueStatus(struct apiCon *con, struct apiThread *thread, const char *http_status) {
+    struct char_buffer reply = { 0 };
+    reply.alloc = 256;
+    reply.buffer = cmalloc(reply.alloc);
+    if (!reply.buffer) {
+        apiCloseCon(con, thread);
+        return;
+    }
+    reply.len = formatStatus(reply.buffer, reply.alloc, con->keepalive, http_status);
+    con->bytesSent = 0;
+    apiAttachReply(con, thread, reply);
+    apiSendData(con, thread);
+}
+
+// the error reply of a discarding connection is out: shut down our write side
+// and keep draining input until the client closes (or the limits hit)
+static void apiErrorReplySent(struct apiCon *con, struct apiThread *thread) {
+    if (con->readEOF) {
+        apiCloseCon(con, thread);
+        return;
+    }
+    apiReleaseReply(con, thread);
+
+    shutdown(con->fd, SHUT_WR);
+    con->lastProgress = mstime(); // start of the input drain
+    apiUpdateEvents(con, thread);
+}
+
+// the client closed its write side: stop reading, finish the pending reply,
+// then close
+static void apiSetReadEOF(struct apiCon *con, struct apiThread *thread) {
+    con->readEOF = 1;
+    con->keepalive = 0;
+    apiUpdateEvents(con, thread);
+}
+
+#ifndef API_REPLY_STALL_TIMEOUT
+#define API_REPLY_STALL_TIMEOUT (30 * SECONDS)
+#endif
+
+// Close connections whose reply has made no progress for a while. A client
+// that neither reads nor closes produces no events, and its reply memory could
+// otherwise keep this worker over its limit, and its paused reads off, forever.
+static void apiSweepStalled(struct apiThread *thread, int64_t now) {
+    for (int j = 0; j < Modes.api_fds_per_thread; j++) {
+        struct apiCon *con = &thread->cons[j];
+        if (!con->open) {
+            continue;
+        }
+        if (apiReplyPending(con)) {
+            if (now - con->lastProgress > API_REPLY_STALL_TIMEOUT) {
+                if (antiSpam(&thread->antiSpam[8], 5 * SECONDS)) {
+                    fprintf(stderr, "API: closing connection, reply made no progress for %d s\n",
+                            (int) (API_REPLY_STALL_TIMEOUT / SECONDS));
+                }
+                apiShutdown(con, thread, __LINE__, 0);
+            }
+        } else if (con->discardInput && now - con->lastProgress > API_DISCARD_MAX_TIME) {
+            // with discardInput set, no pending reply means the error reply is
+            // out (apiErrorReplySent) and lastProgress marks the drain start
+            apiCloseCon(con, thread);
+        }
+    }
+}
+
 static void apiSendData(struct apiCon *con, struct apiThread *thread) {
     struct char_buffer *reply = &con->reply;
     int toSend = reply->len - con->bytesSent;
 
     if (toSend <= 0) {
-        if ((con->events & EPOLLOUT)) {
-            con->events = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP;
-            struct epoll_event epollEvent = { .events = con->events };
-            epollEvent.data.ptr = con;
-
-            if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
-                perror("apiResetCon() epoll_ctl fail:");
-            }
-        }
+        apiUpdateEvents(con, thread);
         if (toSend < 0) {
             fprintf(stderr, "wat?! toSend < 0\n");
         }
@@ -1579,11 +1745,19 @@ static void apiSendData(struct apiCon *con, struct apiThread *thread) {
 
     if (nwritten > 0) {
         con->bytesSent += nwritten;
+        con->lastProgress = mstime();
     }
 
     // all data has been sent, reset the connection
     if (nwritten == toSend) {
+        if (con->discardInput) {
+            apiErrorReplySent(con, thread);
+            return;
+        }
         apiResetCon(con, thread);
+        if (con->open) {
+            apiUpdateEvents(con, thread);
+        }
         return;
     }
 
@@ -1603,15 +1777,7 @@ static void apiSendData(struct apiCon *con, struct apiThread *thread) {
     //fprintf(stderr, "wrote only %d of %d\n", nwritten, toSend);
 
     // couldn't write everything, set EPOLLOUT
-    if (!(con->events & EPOLLOUT)) {
-        con->events = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP | EPOLLOUT;
-        struct epoll_event epollEvent = { .events = con->events };
-        epollEvent.data.ptr = con;
-
-        if (epoll_ctl(thread->epfd, EPOLL_CTL_MOD, con->fd, &epollEvent)) {
-            perror("apiSendData() epoll_ctl fail:");
-        }
-    }
+    apiUpdateEvents(con, thread);
 
     return;
 }
@@ -1634,10 +1800,41 @@ static void apiShutdown(struct apiCon *con, struct apiThread *thread, int line, 
 
 static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
 
+    if (con->discardInput) {
+        // an error reply is queued or sent: drop what the client still sends,
+        // so that closing doesn't reset the connection before the client has
+        // read the reply. Bounded by bytes here and by time in apiSweepStalled.
+        char sink[4096];
+        int n = recv(con->fd, sink, sizeof(sink), 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            return;
+        }
+        if (n > 0) {
+            con->discardedBytes += n;
+            if (con->discardedBytes < API_DISCARD_MAX_BYTES) {
+                return;
+            }
+        }
+        if (n == 0 && apiReplyPending(con)) {
+            // client is done sending, finish the reply first
+            apiSetReadEOF(con, thread);
+            return;
+        }
+        apiCloseCon(con, thread);
+        return;
+    }
+
     // delay processing requests until we have more memory
-    if (thread->responseBytesBuffered > 512 * 1024 * 1024) {
+    if (thread->responseBytesBuffered > API_THREAD_BUFFERED_MAX) {
         if (antiSpam(&thread->antiSpam[2], 5 * SECONDS)) {
             fprintf(stderr, "Delaying request processing due to per thread memory limit: 512 MB\n");
+        }
+        // stop read interest, or level-triggered epoll wakes us again at once;
+        // apiResumePaused() turns it back on once replies have been sent
+        if (!con->readPaused) {
+            con->readPaused = 1;
+            thread->readPausedCount++;
+            apiUpdateEvents(con, thread);
         }
         return;
     }
@@ -1649,11 +1846,6 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
 
     int end_pad = 32;
     size_t requestMax = 1024 + 13 * API_REQ_LIST_MAX + end_pad;
-    if (request->len > requestMax) {
-        send400(con->fd, con->keepalive);
-        apiResetCon(con, thread);
-        return;
-    }
     if (!request->alloc) {
         request->alloc = 2048;
         request->buffer = realloc(request->buffer, request->alloc);
@@ -1684,6 +1876,12 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     }
 
     if (nread == 0) {
+        if (apiReplyPending(con)) {
+            // the client closed its write side after a complete request
+            // (TCP half-close): stop reading, finish the reply, then close
+            apiSetReadEOF(con, thread);
+            return;
+        }
         apiShutdown(con, thread, __LINE__, 0);
         return;
     }
@@ -1709,6 +1907,13 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     char *newline = memchr(req_start + oldlen, '\n', req_len - oldlen);
     if (!newline || !strstr(req_start + imax(0, oldlen - 4), "\r\n\r\n")) {
         // request not complete
+        if (request->len + end_pad >= requestMax) {
+            // the buffer is full and the request is still incomplete: it's too
+            // long. The rest of it is unread, so the connection can't be reused.
+            con->keepalive = 0;
+            con->discardInput = 1;
+            apiQueueStatus(con, thread, "400 Bad Request");
+        }
         return;
     }
 
@@ -1802,8 +2007,6 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
         return;
     }
 
-    thread->responseBytesBuffered += reply.len;
-
     // at header before payload
     char header[API_REQ_PADSTART];
     char *p = header;
@@ -1830,6 +2033,7 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     //fprintf(stderr, "hlen %d\n", hlen);
     if (hlen >= API_REQ_PADSTART) {
         fprintf(stderr, "API error: API_REQ_PADSTART insufficient\n");
+        sfree(reply.buffer);
         send500(con->fd, con->keepalive);
         apiResetCon(con, thread);
         return;
@@ -1840,7 +2044,7 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     // copy the header into the correct position immediately before the payload (which we already have)
     memcpy(reply.buffer + con->bytesSent, header, hlen);
 
-    con->reply = reply;
+    apiAttachReply(con, thread, reply);
     apiSendData(con, thread);
 }
 static void acceptCon(struct apiCon *con, struct apiThread *thread) {
@@ -1985,6 +2189,8 @@ static void *apiThreadEntryPoint(void *arg) {
         if (now > next_stats_sync) {
             next_stats_sync = now + 1 * SECONDS;
 
+            apiSweepStalled(thread, now);
+
             struct timespec used = { 0 };
             end_cpu_timing(&cpu_timer, &used);
             int micro = (int) (used.tv_sec * 1000LL * 1000LL + used.tv_nsec / 1000LL);
@@ -2008,25 +2214,33 @@ static void *apiThreadEntryPoint(void *arg) {
                 continue;
             }
 
-            if (event.events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
-                if (con->open) {
-                    apiReadRequest(con, thread);
-                } else {
-                    apiShutdown(con, thread, __LINE__, 0);
-                }
+            if (!con->open) {
+                // closed earlier while handling this batch of events
                 continue;
             }
 
-            if (con->open) {
-                if (event.events & EPOLLIN) {
-                    apiReadRequest(con, thread);
-                }
-                if (event.events & EPOLLOUT) {
+            if (event.events & EPOLLERR) {
+                apiShutdown(con, thread, __LINE__, 0);
+                continue;
+            }
+
+            // EPOLLRDHUP means the client's write side is closed: read to EOF,
+            // keep sending pending output. On EPOLLHUP the send fails and
+            // closes the connection.
+            if ((event.events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP))
+                    && !con->readEOF && !con->readPaused) {
+                apiReadRequest(con, thread);
+            }
+            if (con->open && (event.events & (EPOLLOUT | EPOLLHUP))) {
+                if (apiReplyPending(con)) {
                     apiSendData(con, thread);
+                } else if ((event.events & EPOLLHUP) && (con->readEOF || con->readPaused)) {
+                    // nothing to send and we are not reading: the client is gone
+                    apiShutdown(con, thread, __LINE__, 0);
                 }
             }
 
-            if (con->wakeups++ > 512 * 1024) {
+            if (con->open && con->wakeups++ > 512 * 1024) {
                 if (antiSpam(&thread->antiSpam[7], 5 * SECONDS)) {
                     fprintf(stderr, "connection triggered too many events (bad webserver logic), send 500 :/ (EPOLLIN: %d, EPOLLOUT: %d) "
                             "(reply.len: %d, bytesSent: %d, request.len: %d open: %d)\n",
@@ -2043,6 +2257,7 @@ static void *apiThreadEntryPoint(void *arg) {
             }
 
         }
+        apiResumePaused(thread);
     }
 
     for (int j = 0; j < Modes.api_fds_per_thread; j++) {
@@ -2255,8 +2470,10 @@ static struct char_buffer apiGenerateAircraftJsonBuffer(threadpool_buffer_t *pbu
 
     p = safe_snprintf(p, end, "  \"aircraft\" : [");
 
-    memcpy(p, buffer->json, buffer->jsonLen);
-    p += buffer->jsonLen;
+    if (buffer->jsonLen > 0) {
+        memcpy(p, buffer->json, buffer->jsonLen);
+        p += buffer->jsonLen;
+    }
 
     // json objects in cache are terminated by a comma: \n{ .... },
     if (*(p-1) == ',')
@@ -2356,8 +2573,31 @@ static struct char_buffer apiGenerateGlobeJsonBuffer(int globe_index, threadpool
     return cb;
 }
 
-struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer) {
+// Read locks the snapshot with timestamp *snapshot if a buffer still holds it, so the
+// tiles of one globe pass come from the same snapshot.  The lock is taken per tile, not
+// for the whole pass, so apiUpdate() is not held off while the tiles are written.
+// If the pass spans two updates, that snapshot is gone: lock the current one and
+// continue the pass with it.  *snapshot == 0 starts a pass.
+static struct apiBuffer *apiBufferAcquireSnapshot(int64_t *snapshot) {
+    if (*snapshot) {
+        for (int i = 0; i < 2; i++) {
+            struct apiBuffer *buffer = &Modes.apiBuffer[i];
+            if (pthread_rwlock_tryrdlock(&buffer->lock) != 0) {
+                continue;
+            }
+            if (buffer->timestamp == *snapshot) {
+                return buffer;
+            }
+            pthread_rwlock_unlock(&buffer->lock);
+        }
+    }
     struct apiBuffer *buffer = apiBufferAcquire(0);
+    *snapshot = buffer->timestamp;
+    return buffer;
+}
+
+struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer, int64_t *snapshot) {
+    struct apiBuffer *buffer = apiBufferAcquireSnapshot(snapshot);
     struct char_buffer cb = apiGenerateGlobeJsonBuffer(globe_index, pbuffer, buffer);
     pthread_rwlock_unlock(&buffer->lock);
     return cb;
